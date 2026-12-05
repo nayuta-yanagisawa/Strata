@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Pack the incoai DFlash2 drafter for Qwen3.8-Flash-Next (safetensors) into the engine's runtime file.
+"""Pack a DFlash2 drafter (safetensors + config.json: incoai/Qwen3.8-Flash-Next-DFlash2, RadixArk/Qwen4-35B-A3B-Dflash2) into the engine's runtime file.
 
-    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector]
+    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector] [--source NAME]
     python tools/dflash2_pack.py --convert-selector in.pack out.pack      (a finished Q4_0 pack: its bf16 selector codebooks become Q4_0, nothing else changes)
 
 Format (little endian): "DF2P", u32 version (1), u32 index_len, a text index (padded with spaces so the data starts on a 4096 multiple), then
@@ -10,6 +10,10 @@ the tensors, each 256-byte aligned at its offset (from the end of the index).  I
 dtypes: "q8_0" (ggml Q8_0 blocks, 34 bytes per 32 values, rows of the weight matrix [out][in] one after the other: what the engine's
 multi-column MMVQ reads), "f32" (norms, the two conv base kernels), "q4_0" (--q4_0: ggml Q4_0 blocks, 18 bytes per 32 values, the matrices only; the engine tiles them like Q8_0, see gemm4_kernel in
 src/kernels/cuda/dflash2.cu), "bf16" (the selector's two codebooks: only gathered rows are read; with --q4_0-selector they are "q4_0" rows in block order, not tiled).
+The `cfg` lines carry the drafter's shape (hidden, layers, heads, kv_heads, head_dim, inter, window, rope_theta, taps, ...); the engine reads the widths, the rope
+base and the tapped layers from them and refuses a pack whose head counts are not the ones it is compiled for.  `cfg source` names the checkpoint (--source; the
+default is the Flash-Next checkpoint's name for a hidden size of 2560, else the folder the safetensors file is in).  A config that says the drafter's attention is
+causal (`is_causal`, else `dflash_config.causal`: the keys llama.cpp's converter reads) adds `cfg causal 1`: a block row then attends to the block's rows up to its own.
 The matrices' quantization matches ggml's quantize_row_q8_0 (d = amax / 127, q = round(x / d), d stored as fp16); the research harness
 (tools/dflash2/q8test.py) measured no acceptance loss from it.
 """
@@ -20,8 +24,8 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import json
+import os
 import struct
-import sys
 
 import numpy as np
 
@@ -105,7 +109,10 @@ def quant_q4_0(w):
     return out.tobytes()
 
 
-def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
+FLASH_NEXT_SOURCE = "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744"
+
+
+def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False, source=None):
     """Write the engine's runtime file for the drafter in `st_path` (+ its config.json). Returns the number of bytes written."""
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
@@ -152,13 +159,20 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         a = raw_bf16(f, "candidate_selector." + n)
         add("candidate_selector." + n, "bf16", a.shape, a.tobytes())
 
+    if source is None:
+        source = FLASH_NEXT_SOURCE if cfg["hidden_size"] == 2560 else os.path.basename(os.path.dirname(os.path.abspath(st_path))) or "unknown"
     meta = {
         "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
         "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": cfg["rope_parameters"]["rope_theta"],
         "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
-        "vocab": cfg["vocab_size"], "source": "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744",
+        "vocab": cfg["vocab_size"], "source": source,
     }
+    causal = cfg.get("is_causal")
+    if causal is None:
+        causal = dc.get("causal")
+    if causal:
+        meta["causal"] = 1
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
     for t in tensors:
@@ -265,10 +279,18 @@ def main():
         convert_selector_q4(sys.argv[2], sys.argv[3])
         return
     flags = ("--q4_0", "--q4_0-selector")
-    args = [a for a in sys.argv[1:] if a not in flags]
+    argv = sys.argv[1:]
+    source = None
+    if "--source" in argv:
+        i = argv.index("--source")
+        if i + 1 >= len(argv):
+            sys.exit(__doc__)
+        source = argv[i + 1]
+        del argv[i:i + 2]
+    args = [a for a in argv if a not in flags]
     if len(args) < 3:
         sys.exit(__doc__)
-    pack(*args[:3], q4="--q4_0" in sys.argv[1:] or "--q4_0-selector" in sys.argv[1:], q4_selector="--q4_0-selector" in sys.argv[1:])
+    pack(*args[:3], q4="--q4_0" in argv or "--q4_0-selector" in argv, q4_selector="--q4_0-selector" in argv, source=source)
 
 
 if __name__ == "__main__":

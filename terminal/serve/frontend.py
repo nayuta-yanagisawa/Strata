@@ -65,6 +65,7 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
+        self.qwen4_efforts = QWEN4_EFFORTS_MARK in self.source
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -183,11 +184,17 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 
 
 _EFFORT_QWEN = dict(EFFORT)
+# Qwen4-35B-A3B's template knows xhigh, high (its default) and low, and writes "off" itself for enable_thinking=false; it refuses
+# "medium".  A client's low, high and xhigh are the template's levels of the same name, and "medium" is high, the level a request that
+# names none runs at.
+_EFFORT_QWEN4 = {**_EFFORT_QWEN, "medium": "high", "high": "high"}
+QWEN4_EFFORTS_MARK = "Supported efforts are xhigh, high, low and off"
 _FAMILY: str | None = None
 
 
-def use_family(family: str | None) -> None:
-    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini."""
+def use_family(family: str | None, efforts: str | None = None) -> None:
+    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini.
+    `efforts="qwen4"`: the Qwen form with the levels of Qwen4-35B-A3B's template (ChatTemplate.qwen4_efforts)."""
     global _FAMILY
     _FAMILY = family
     EFFORT.clear()
@@ -199,7 +206,7 @@ def use_family(family: str | None) -> None:
         from serve import inkling_dialect
         EFFORT.update(inkling_dialect.EFFORT)
         return
-    EFFORT.update(_EFFORT_QWEN)
+    EFFORT.update(_EFFORT_QWEN4 if efforts == "qwen4" else _EFFORT_QWEN)
 
 
 def effort_kwargs(value) -> dict:
@@ -448,6 +455,53 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
                             _mark(content[j + len("</think>"):], own))
         out.append(m)
     return out, _mark_deep(tools, tags), True
+
+
+# ---- Qwen4's segments (tools/strata_tokenizer.py SEGMENT_CUT): the reference encoder (encoding_qwen4.py in the model repo) tokenizes the
+# template's own text, each message's text and each tool schema apart; the Jinja template gives one string.  These two put the cut
+# character where two segments meet and a token could otherwise span them.
+_CUT_ROLES = ("system", "developer", "user", "tool")
+_QWEN4_HEAD_RE = re.compile(r"\A(<\|im_start\|>system\n)(Reasoning effort is set to (?:xhigh|high|low|off)\.)(?:(\n\n)(?=# Tools\n))?")
+_QWEN4_TOOLS_OPEN = "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+_QWEN4_TOOLS_CLOSE = "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+
+
+def cut_message_segments(messages: list[dict], cut: str) -> list[dict]:
+    """`messages` with the cut character around every text of a system, user or tool message (a string content, or each text part of
+    a list).  An empty text becomes one cut: the template's lines before and after it are two segments (a tool message with no
+    output: "tool\n" and "\n<|im_end|>").  An assistant message's text sits between control tokens, which bound a segment by themselves."""
+    def wrap(text):
+        return (cut + text + cut if text else cut) if isinstance(text, str) else text
+
+    out = []
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") in _CUT_ROLES:
+            content = m.get("content")
+            if isinstance(content, str):
+                m = {**m, "content": wrap(content)}
+            elif isinstance(content, list):
+                m = {**m, "content": [wrap(x) if isinstance(x, str) else {**x, "text": wrap(x.get("text"))}
+                                      if isinstance(x, dict) and x.get("type") == "text" else x for x in content]}
+        out.append(m)
+    return out
+
+
+def cut_template_segments(prompt: str, cut: str) -> str:
+    """The rendered prompt with the cut character between the segments of the template's first system turn: its role line, the
+    reasoning-effort sentence, the separator, and each tool schema with the newline after it.  `prompt` is the template's output for
+    messages whose literal tags are still marks (mark_think_literals), so the texts matched here are the template's own."""
+    m = _QWEN4_HEAD_RE.match(prompt)
+    if m is None:
+        return prompt
+    head = m.group(1) + cut + m.group(2) + cut + (m.group(3) + cut if m.group(3) else "")
+    rest = prompt[m.end():]
+    if m.group(3):
+        i = rest.find(_QWEN4_TOOLS_OPEN)
+        j = rest.find(_QWEN4_TOOLS_CLOSE, i)
+        if i >= 0 and j >= 0:
+            i += len(_QWEN4_TOOLS_OPEN)
+            rest = rest[:i] + cut + rest[i:j].replace("\n", cut + "\n" + cut) + rest[j:]
+    return head + rest
 
 
 _THINK_MARK_RE = re.compile("|".join(THINK_MARKS))

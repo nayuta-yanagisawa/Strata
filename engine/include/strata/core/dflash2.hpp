@@ -1,8 +1,10 @@
-// include/strata/core/dflash2.hpp - the DFlash2 drafter for Qwen3.8-Flash-Next on the GPU (CUDA and HIP).
+// include/strata/core/dflash2.hpp - the DFlash2 block drafter on the GPU (CUDA and HIP).
 //
 // incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0) is a block drafter: 5 transformer layers of hidden 2560 that read the target's hidden
 // states (the mean of the 4 hyper-connection streams after layers 5, 15, 25, 35, 45) as context and, from the last accepted token plus
-// 7 mask tokens, produce 7 draft tokens in one forward pass.  A candidate selector (the head's top-16 per row, a rank-256 bilinear
+// 7 mask tokens, produce 7 draft tokens in one forward pass.  The numbers below are that drafter's; the pack's `cfg` lines give the hidden
+// and intermediate widths, the layer count, the rope base and the tapped layers, and the head counts are the compiled ones
+// (kernels/dflash2.hpp), so a build for another geometry runs that target's drafter (RadixArk/Qwen4-35B-A3B-Dflash2 on q4_lite).  A candidate selector (the head's top-16 per row, a rank-256 bilinear
 // score between the previous pick and each candidate) picks the path left to right.  tools/dflash2_pack.py packs it as Q8_0.
 //
 //   context    taps (5 x 2560 per accepted row) -> fc (12800 -> 2560) -> hidden_norm -> per layer K (norm + rope) and V -> ring slot pos % R
@@ -193,8 +195,10 @@ private:
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
-    int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680;   // (Flash-Next's, until load() reads the pack's)
+    int window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
+    bool causal_ = false;   ///< the pack's `cfg causal 1`: a block row attends to the block's rows up to its own (kernels::df2_attention_causal)
     std::vector<int> taps_;
     int64_t vocab_ = 0;
 
@@ -240,14 +244,14 @@ private:
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use: a window logged near the end of a long prompt costs 8 chunks)
-    struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [256][2560], scales [256][80], row logged
+    struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [256][hidden], scales [256][hidden / 32], row logged
     struct Lineage {
         std::vector<int32_t> hist;                        ///< the token of every position the ring was filled for (serve)
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;
         uint64_t bytes() const;
         void truncate(int64_t keep);                      ///< forget the rows of positions >= keep
-        LogChunk& writable(size_t chunk);                 ///< the chunk, allocated or un-shared first
+        LogChunk& writable(size_t chunk, int width);      ///< the chunk, allocated (for rows of `width` codes) or un-shared first
     };
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last

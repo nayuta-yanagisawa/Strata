@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _paths import gguf_lib  # noqa: E402
 gguf = gguf_lib()
 
-H, FF, NE = 2560, 640, 512
+H, FF, NE = 2560, 640, 512          # Flash-Next's; main() takes the model's own from the expert tensors' shapes
 BLOB = 3 * (H * FF * 18 // 64)
 Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
       "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.indexer.index_qk_proj.weight",
@@ -57,6 +57,7 @@ def q8_0(x: np.ndarray) -> bytes:
 
 def blob_of(gu: np.ndarray, dn: np.ndarray) -> bytes:
     """gu: (1280, 720) Q2_0 rows (gate rows 0..639, up rows 640..1279); dn: (2560, 180)."""
+    blob = 3 * (H * FF * 18 // 64)
     gub = gu.reshape(2 * FF, H // 64, 18)
     inter = np.empty_like(gub)
     inter[0::2] = gub[:FF]
@@ -64,7 +65,7 @@ def blob_of(gu: np.ndarray, dn: np.ndarray) -> bytes:
     dnb = dn.reshape(H, FF // 64, 18)
     parts = [inter[:, :, 2:].tobytes(), dnb[:, :, 2:].tobytes(), inter[:, :, :2].tobytes(), dnb[:, :, :2].tobytes()]
     out = b"".join(parts)
-    assert len(out) == BLOB, len(out)
+    assert len(out) == blob, len(out)
     return out
 
 
@@ -83,10 +84,15 @@ def main() -> int:
     d_type = int(dn_t.tensor_type)
     gu = np.asarray(gu_t.data)
     dn = np.asarray(dn_t.data)
+    # the shape of this model's experts: gate_up_proj is [experts][2 x ff][embd], down_proj [experts][embd][ff] (Flash-Next: 512, 640,
+    # 2560; Qwen4-35B-A3B: 256, 512, 2048); the last axis is in quant blocks here, so it is not read
+    global H, FF, NE, BLOB
+    NE, FF, H = int(gu.shape[0]), int(gu.shape[1]) // 2, int(dn.shape[1])
+    BLOB = 3 * (H * FF * 18 // 64)
     exp_meta = out / "experts.txt"
     q2_0_id = int(gguf.GGMLQuantizationType.Q2_0)
     if gu_type == q2_0_id and d_type == q2_0_id:
-        assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
+        assert gu.shape == (NE, 2 * FF, H // 64 * 18) and dn.shape == (NE, H, FF // 64 * 18), (gu.shape, dn.shape)
         with open(out / "experts.bin", "wb") as f:
             for e in range(NE):
                 f.write(blob_of(gu[e], dn[e]))

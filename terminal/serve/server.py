@@ -321,7 +321,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     openai_collect,
 )
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
-                            parser_for_template, anthropic_to_messages, anthropic_tools,
+                            parser_for_template, anthropic_to_messages, anthropic_tools, cut_message_segments, cut_template_segments,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
@@ -4486,7 +4486,7 @@ class Service:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
         import serve.frontend as _frontend
-        _frontend.use_family(family)
+        _frontend.use_family(family, efforts="qwen4" if family is None and getattr(self.template, "qwen4_efforts", False) else None)
 
     _force_text = None
 
@@ -5644,7 +5644,12 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        cut = getattr(self.tok, "segment_cut", None)   # Qwen4: no token spans two of the reference encoder's segments
+        if cut:
+            marked = cut_message_segments(marked, cut)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
+        if cut:
+            prompt = cut_template_segments(prompt, cut)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
@@ -5969,7 +5974,12 @@ class Service:
             if self.inkling:
                 marked = inkling_dialect.prepare_messages(marked)
                 kw = inkling_dialect.template_kwargs(kw)
+            seg = getattr(self.tok, "segment_cut", None)
+            if seg:
+                marked = cut_message_segments(marked, seg)
             text = self.template.render(marked, tools=marked_tools, **kw)
+            if seg:
+                text = cut_template_segments(text, seg)
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
                 text = text[:cut]

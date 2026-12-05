@@ -1,4 +1,4 @@
-// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp) for Qwen3.8-Flash-Next.
+// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp).
 //
 // The drafter's matrices run through the engine's multi-column MMVQ (native_q8_0_mmvq); what is here is everything between
 // them: the grouped dynamic 2-tap convolution, the per-head RMS norm + rotary rotation, the windowed non-causal attention over a
@@ -6,14 +6,24 @@
 // the given stream, allocate nothing and are graph-capturable.  Layouts are row-major f32 unless noted.
 #pragma once
 
+#include "strata/core/geometry.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace strata::kernels {
 
+/// The drafter's head counts are compiled in (the attention kernels' tiles are built on them).  A drafter is trained for one target, so they follow
+/// the compiled geometry: Flash-Next's drafter (hidden 2560) has 32 query heads over 8 K/V heads, the 35B-A3B class's (hidden 2048) 16 over 2.
+/// Everything else of the drafter's shape (hidden, intermediate, layers, rope base, tapped layers) is read from the pack.
+constexpr bool kDf2Wide = core::kCompiledGeometry.n_embd != 2048;
 constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
-constexpr int kDf2Kv = 8;              ///< K/V heads
-constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
+constexpr int kDf2Heads = kDf2Wide ? 32 : 16;   ///< query heads
+constexpr int kDf2Kv = kDf2Wide ? 8 : 2;        ///< K/V heads
+constexpr int kDf2Gqa = kDf2Heads / kDf2Kv;     ///< query heads per K/V head
+constexpr int kDf2QGroups = kDf2Heads / 4;      ///< attention blocks per chunk: one per 4 query heads (their 32 queries of the 8 rows)
+constexpr int kDf2GroupsPerKv = kDf2Gqa / 4;    ///< attention blocks that read the same K/V head
+static_assert(kDf2Gqa % 4 == 0 && kDf2Heads == kDf2Kv * kDf2Gqa, "the attention kernels take the query heads four at a time within a K/V head");
 constexpr int kDf2Hd = 128;            ///< head dim
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
@@ -39,10 +49,10 @@ void df2_norm_rope(const float* in, int in_stride, const float* gamma, const int
 /// out[slot(r)][c] = in[r][c], slot as above (the value half of the ring write).
 void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod, int rows, int cols, void* stream);
 
-/// Attention of the block's 8 query rows (q: [8][32][128], already normed and rotated) over the context ring (kring, vring:
-/// head-major [8][ring_slots][128]) and the block's own keys (kblk, vblk: [8][8][128]).  Row i at position s + i sees context position j when
-/// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
-/// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
+/// Attention of the block's 8 query rows (q: [8][kDf2Heads][128], already normed and rotated) over the context ring (kring, vring:
+/// head-major [kDf2Kv][ring_slots][128]) and the block's own keys (kblk, vblk: [8][kDf2Kv][128]).  Row i at position s + i sees context position j when
+/// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key (df2_attention_causal: those of rows 0..i).  `s` is read from *anchor_pos
+/// on the device.  Partials in `part` ([kDf2MaxChunks][kDf2QGroups][32][130] floats) are combined and the 8 output rows (kDf2Heads * 128 wide) written planar-quantized to xq / xd.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
@@ -61,6 +71,9 @@ void df2_rope_table_cpu(const int32_t* pos, int rows, float theta, float* table)
 void df2_gemm_variant(int v);
 /// Bench only: attention variants (bit 0 skips Q K^T, bit 1 skips P V).
 void df2_attention_variant(int v);
+/// The block's own keys, for the whole process: false (the default) every row sees all of them, true (a drafter trained with causal attention, the pack's
+/// `cfg causal 1`) row i sees the keys of rows 0..i.  The context keys are not affected.  The drafter sets it at load.
+void df2_attention_causal(bool on);
 /// Bench only (SYCL): keys per attention work-group, 64 or 128 (0 = the default).
 void df2_attention_chunk(int ck);
 /// q4: the weights are the Q4_0 nibble plane (n_out * n_in / 2 bytes, see gemm4_kernel in dflash2.cu) then the fp16 scale plane (df2_q4_tile); all matrices of a launch share the format.

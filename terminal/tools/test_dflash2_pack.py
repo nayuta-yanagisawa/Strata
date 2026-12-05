@@ -110,6 +110,24 @@ class PackWithoutTorch(unittest.TestCase):
         self.assertIn("candidate_selector.successor_codebook", names)
         self.assertEqual(len(data), size)
 
+    def index(self, out):
+        data = out.read_bytes()
+        return data[12:12 + struct.unpack("<I", data[8:12])[0]].decode().splitlines()
+
+    def test_source_and_causal_are_cfg_lines(self):
+        out = self.dir / "plain.pack"
+        self.pack(out)
+        plain = self.index(out)
+        self.assertIn("cfg source %s" % self.dir.name, plain, "a checkpoint that is not Flash-Next's is named after its folder")
+        self.assertFalse(any(l.startswith("cfg causal") for l in plain), "a config without is_causal keeps the block's attention as it was")
+        cfg2 = self.dir / "causal.json"
+        cfg2.write_text(json.dumps({**CFG, "is_causal": True}))
+        new.pack(str(self.dir / "model.safetensors"), str(cfg2), str(out), say=lambda *_: None, source="some/Drafter rev1")
+        named = self.index(out)
+        self.assertIn("cfg source some/Drafter_rev1", named)
+        self.assertIn("cfg causal 1", named)
+        self.assertEqual([l for l in plain if l.startswith("t ")], [l for l in named if l.startswith("t ")], "the tensors do not move")
+
     def test_a_matrix_is_ggml_q8_0_of_the_widened_values(self):
         out = self.dir / "q8.pack"
         self.pack(out)

@@ -95,6 +95,14 @@ O200K_PATTERN = (
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
 
+# Qwen4-35B-A3B's `qwen4`: the `qwen35` split, and a piece that is itself a token is taken whole instead of being built from
+# merges (llama.cpp src/llama-vocab.cpp, master 2026-12-04: tokenizer_pre "qwen4" -> LLAMA_VOCAB_PRE_TYPE_QWEN35 with ignore_merges).
+QWEN4_PRE = "qwen4"
+# Qwen4's chat encoding tokenizes a prompt segment by segment (the template's own text, each message's text, each tool schema): no
+# token spans two segments, so a tool result that ends in a newline keeps it apart from the newline the template writes after it.
+# The server writes this character between two segments of a rendered prompt; the encoder ends the text there and emits nothing for it.
+SEGMENT_CUT = "\U000F0DFF"
+
 
 # The `qwen2` pre-tokenizer (Qwen2 / Qwen3-Next; llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2,
 # `.ref`-equivalent src/llama-vocab.cpp L391-398, fetched master 2026-11-12).  It is the `qwen35` pattern
@@ -141,7 +149,7 @@ def pre_tokenizer_kind(pre) -> str | None:
     """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "o200k", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
-    if p == "qwen35":
+    if p == "qwen35" or p == QWEN4_PRE:
         return "qwen35"
     if p == "qwen2":
         return "qwen2"
@@ -157,7 +165,7 @@ class Tokenizer:
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None):
         self.tokens = tokens
         self.pre = pre
-        self.ignore_merges = pre in O200K_PRES
+        self.ignore_merges = pre in O200K_PRES or pre == QWEN4_PRE
         if pre_tokenizer_kind(pre) is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
@@ -217,8 +225,10 @@ class Tokenizer:
         self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
         # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
         # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
-        self._always_re = self._alt(always)
-        self._special_re = self._alt(list(self.special_tokens))
+        self.segment_cut = SEGMENT_CUT if pre == QWEN4_PRE else None
+        cut = [self.segment_cut] if self.segment_cut else []
+        self._always_re = self._alt(always + cut)
+        self._special_re = self._alt(list(self.special_tokens) + cut)
         # Initialize once, rather than allocating a default dict and looking it up
         # through __dict__.setdefault on each encoded segment or decoded token.
         self._piece_ids: dict[str, list[int]] = {}
@@ -420,7 +430,9 @@ class Tokenizer:
                 continue
             if start > pos:
                 out.extend(self._encode_plain(text[pos:start]))
-            out.append(self.special_tokens[m.group(0)])
+            tid = self.special_tokens.get(m.group(0))
+            if tid is not None:                         # None: a segment cut, which only ends the text before it
+                out.append(tid)
             pos = m.end()
             if marks is not None:
                 marks.append((pos, len(out)))

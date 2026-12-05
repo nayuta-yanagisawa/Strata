@@ -1690,6 +1690,20 @@ def data_dir_of(args: list[Any]) -> Path | None:
     return None
 
 
+FLASH_NEXT_HIDDEN = 2560      # the hidden size of Flash-Next and of its drafter (a pack's "cfg hidden" line)
+
+
+def _pack_hidden(path: str | None) -> int | None:
+    """The hidden size a DFlash2 pack was made for (tools/dflash2_pack.py writes "cfg hidden N" into the pack's text index); None when
+    the file is not there or is not such a pack."""
+    try:
+        with open(path, "rb") as f:
+            m = re.search(rb"cfg hidden (\d+)\n", f.read(4096))
+    except (OSError, TypeError):
+        return None
+    return int(m.group(1)) if m else None
+
+
 def _flag_value(args: list[Any], flag: str) -> str | None:
     items = [str(a) for a in args or []]
     return items[items.index(flag) + 1] if flag in items and items.index(flag) + 1 < len(items) else None
@@ -1732,6 +1746,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             name = known_name_of_file(args) or FILE_FITS_AS        # a file that is exactly a known set gets that set's table entry; any other the general defaults
     if not supported_model(name, family, named=normalize(cfg.get("drafting")) == "dflash2"):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto...)
         asked = normalize(cfg.get("drafting"))
+        if asked != "off" and cfg.get("mtp") is not False and _flag_value(args, "--draft") == "dflash2" and \
+                _pack_hidden(_flag_value(args, "--draft-model")) not in (None, FLASH_NEXT_HIDDEN):
+            return Decision(asked, "dflash2")                    # a config that names a drafter pack made for another shape (Qwen4-35B-A3B's): its flags are its own
         if asked == "off" or cfg.get("mtp") is False:            # no drafter for this model (its draft layer is off, or a feed model whose entry says drafter: none): say so, start none
             # "mtp": false: the server's own draft-layer step takes the layer out (and says so); "drafting": "off" alone: taken out here
             cfg["args"] = strip_draft_flags(args) if cfg.get("mtp") is False else strip_mtp_flags(strip_draft_flags(args))
